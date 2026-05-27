@@ -1,0 +1,628 @@
+---
+title: "Bootstrapping Script for DLNM Covid Models"
+output: html_document
+---
+
+## Set-up & Prep
+
+```{r load-libs}
+library(tidyverse)
+library(dlnm)
+library(fixest)
+library(scales)
+```
+
+Load data + create necessary log_cc variable for the third bootstrap.
+
+```{r load-data}
+df_covid_popden <- read.csv("data/covid_data_popden.csv") |>
+  filter(week != 14) |>
+  mutate(log_cc = log(confirmed_cases_fill_noNeg),
+         groc_pharm_ds = (groc_pharm_pchange_baseline * LA1and10)
+  )
+
+# Taken from the dlnm grid results
+best_degree <- 1
+best_lag <- 11
+```
+
+
+Create helper functions for fitting DLNM models.
+
+```{r helper-functions}
+#### Helper functions for creating lag matrices
+create_ml_pchange <- function(df_covid_popden) {
+  mtrx_lag_pchange <- df_covid_popden |>
+    select(groc_pharm_pchange_baseline, week, place_ID) |>
+    pivot_wider(
+      names_from = week,
+      values_from = groc_pharm_pchange_baseline,
+      values_fn = mean
+    ) |>
+    select(-place_ID) |>
+    as.matrix()
+  
+  return (mtrx_lag_pchange)
+}
+
+create_ml_lash <- function(df_covid_popden) {
+  mtrx_lag_LA1_stayhome <- df_covid_popden |>
+    select(LA1and10xstayhome_y_n, week, place_ID) |>
+    pivot_wider(names_from = week,
+                values_from = LA1and10xstayhome_y_n,
+                values_fn = mean) |>
+    select(-place_ID) |>
+    as.matrix()
+  
+  return (mtrx_lag_LA1_stayhome)
+}
+
+create_ml_tmax <- function(df_covid_popden) {
+  mtrx_lag_tmax <- df_covid_popden |>
+    select(Mean_Tmax, week, place_ID) |>
+    pivot_wider(names_from = week,
+                values_from = Mean_Tmax,
+                values_fn = mean) |>
+    select(-place_ID) |>
+    as.matrix()
+  
+  return (mtrx_lag_tmax)
+}
+
+create_ml_sph <- function(df_covid_popden) {
+  mtrx_lag_sph <- df_covid_popden |>
+    select(Mean_sph, week, place_ID) |>
+    pivot_wider(names_from = week,
+                values_from = Mean_sph,
+                values_fn = mean) |>
+    select(-place_ID) |>
+    as.matrix()
+  
+  return (mtrx_lag_sph)
+}
+
+create_ml_srad <- function(df_covid_popden) {
+  mtrx_lag_srad <- df_covid_popden |>
+    select(Mean_srad, week, place_ID) |>
+    pivot_wider(names_from = week,
+                values_from = Mean_srad,
+                values_fn = mean) |>
+    select(-place_ID) |>
+    as.matrix()
+  
+  return (mtrx_lag_srad)
+}
+
+create_ml_pm2.5 <- function(df_covid_popden) {
+  mtrx_lag_pm2.5 <- df_covid_popden |>
+    select(pm2.5, week, place_ID) |>
+    pivot_wider(names_from = week,
+                values_from = pm2.5,
+                values_fn = mean) |>
+    select(-place_ID) |>
+    as.matrix()
+  
+  return (mtrx_lag_pm2.5)
+}
+
+create_ml_pchange_ds <- function(df_covid_popden) {
+  mtrx_lag_pchange_ds <- df_covid_popden |>
+    select(groc_pharm_ds, week, place_ID) |>
+    pivot_wider(
+      names_from = week,
+      values_from = groc_pharm_ds,
+      values_fn = mean
+    ) |>
+    select(-place_ID) |>
+    as.matrix()
+}
+
+#### Helper function for creating an exposure history for a time-varying
+#### variable given a specified lag
+create_exphist <- function(mtrx_timevar, lag) {
+  # rbind - bind each created matrix of exposure history for each row
+  # to each other
+  # lapply(seq(nrow(mtrx_timevar)) - applies
+  # function(i) over each value from 1 to nrow(mtrx_timevar)
+  # function(i) - creates an exposure history for row i of mtrx_timevar
+  # with a specified lag
+  mtrx_exphist <- do.call(rbind, lapply(seq(nrow(mtrx_timevar)),
+    function(i) exphist(mtrx_timevar[i,], lag = lag)
+      )
+    )
+  return(mtrx_exphist)
+}
+
+##### Helper function for creating a crossbasis
+exphist_to_crossbasis <- function(mtrx_exphist,
+                                  lag_i, degree_i) {
+  res <- crossbasis(mtrx_exphist, lag = lag_i,
+             argvar = list(fun = "poly", degree = degree_i),
+             arglag = list(fun = "poly", degree = degree_i))
+  return (res)
+}
+
+##### Helper function for adding crossbasis to dataframe
+add_crossbasis <- function(df_dlnm, mtrx_pchange, mtrx_la1stayhome,
+                           mtrx_tmax, mtrx_srad, mtrx_sph,
+                           mtrx_pm2.5, lag, degree) {
+  # Create exposure histories
+  exphist_groc <- create_exphist(mtrx_pchange, lag = lag)
+  exphist_la1sh <- create_exphist(mtrx_la1stayhome, lag = lag)
+  exphist_tmax <- create_exphist(mtrx_tmax, lag = lag)
+  exphist_srad <- create_exphist(mtrx_srad, lag = lag)
+  exphist_sph <- create_exphist(mtrx_sph, lag = lag)
+  exphist_pm2.5 <- create_exphist(mtrx_pm2.5, lag = lag)
+  
+  # Create crossbases for time-varying variables
+  # Also redefine the column names to easily create the feglm formula call
+  # so that different v1.l1 columns of diff. variables don't get confused
+  crossbasis_groc <- exphist_to_crossbasis(exphist_groc,
+                                           lag,
+                                           degree) |> as.data.frame()
+  names(crossbasis_groc) <- paste0("groc.", names(crossbasis_groc))
+  crossbasis_la1sh <- exphist_to_crossbasis(exphist_la1sh,
+                                           lag,
+                                           degree) |> as.data.frame()
+  names(crossbasis_la1sh) <- paste0("la1sh.", names(crossbasis_la1sh))
+  crossbasis_tmax <- exphist_to_crossbasis(exphist_tmax,
+                                           lag,
+                                           degree) |> as.data.frame()
+  names(crossbasis_tmax) <- paste0("tmax.", names(crossbasis_tmax))
+  crossbasis_srad <- exphist_to_crossbasis(exphist_srad,
+                                           lag,
+                                           degree) |> as.data.frame()
+  names(crossbasis_srad) <- paste0("srad.", names(crossbasis_srad))
+  crossbasis_sph <- exphist_to_crossbasis(exphist_sph,
+                                           lag,
+                                           degree) |> as.data.frame()
+  names(crossbasis_sph) <- paste0("sph.", names(crossbasis_sph))
+  crossbasis_pm2.5 <- exphist_to_crossbasis(exphist_pm2.5,
+                                           lag,
+                                           degree) |> as.data.frame()
+  names(crossbasis_pm2.5) <- paste0("pm2.5.", names(crossbasis_pm2.5))
+
+  # Create full dataframe with added crossbasis matrix columns
+  df_dlnm_temp <- cbind(df_dlnm, 
+                        crossbasis_groc, crossbasis_la1sh,
+                        crossbasis_tmax, crossbasis_srad,
+                        crossbasis_sph, crossbasis_pm2.5)
+  
+  return(df_dlnm_temp)
+}
+
+fit_dlnm <- function(df_covid_popden, best_lag, best_degree) {
+  # Create matrices
+  mtrx_lag_pchange <- create_ml_pchange(df_covid_popden)
+  mtrx_lag_lash <- create_ml_lash(df_covid_popden)
+  mtrx_lag_tmax <- create_ml_tmax(df_covid_popden)
+  mtrx_lag_srad <- create_ml_srad(df_covid_popden)
+  mtrx_lag_sph <- create_ml_sph(df_covid_popden)
+  mtrx_lag_pm2.5 <- create_ml_pm2.5(df_covid_popden)
+  
+  # Add crossbasis
+  df_covid_res <- add_crossbasis(df_covid_popden, mtrx_lag_pchange,
+                                 mtrx_lag_lash, mtrx_lag_tmax,
+                                 mtrx_lag_srad, mtrx_lag_sph,
+                                 mtrx_lag_pm2.5, best_lag, best_degree)
+  
+  # Make formula for fitting the model
+  fml_crossbasis <- paste0(
+     names(df_covid_res)[str_detect(
+    names(df_covid_res), "v[0-9]{1,2}\\.l[0-9]{1,2}")],
+                               collapse = " + ") |> eval()
+  fml_mod <- paste("Mean.R.avg ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + popden_msq + " , 
+                 fml_crossbasis, " | County_FIPS") |> as.formula()
+  mod <- feglm(fml = fml_mod,
+               data = df_covid_res,
+               family = "poisson")
+  return (mod)
+}
+
+fit_dlnm_ds <- function(df_covid_popden, best_lag, best_degree) {
+  # Create matrices
+  mtrx_lag_pchange_ds <- create_ml_pchange_ds(df_covid_popden)
+  mtrx_lag_lash <- create_ml_lash(df_covid_popden)
+  mtrx_lag_tmax <- create_ml_tmax(df_covid_popden)
+  mtrx_lag_srad <- create_ml_srad(df_covid_popden)
+  mtrx_lag_sph <- create_ml_sph(df_covid_popden)
+  mtrx_lag_pm2.5 <- create_ml_pm2.5(df_covid_popden)
+  
+  # Add crossbasis
+  df_covid_res <- add_crossbasis(df_covid_popden, mtrx_lag_pchange_ds,
+                                 mtrx_lag_lash, mtrx_lag_tmax,
+                                 mtrx_lag_srad, mtrx_lag_sph,
+                                 mtrx_lag_pm2.5, best_lag, best_degree)
+  
+  # Make formula for fitting the model
+  fml_crossbasis <- paste0(
+     names(df_covid_res)[str_detect(
+    names(df_covid_res), "v[0-9]{1,2}\\.l[0-9]{1,2}")],
+                               collapse = " + ") |> eval()
+  fml_mod <- paste("Mean.R.avg ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + popden_msq + " , 
+                 fml_crossbasis, " | County_FIPS") |> as.formula()
+  mod <- feglm(fml = fml_mod,
+               data = df_covid_res,
+               family = "poisson")
+  return (mod)
+}
+
+fit_dlnm_log_cc <- function(df_covid_popden, best_lag, best_degree) {
+  # Create matrices
+  mtrx_lag_pchange <- create_ml_pchange(df_covid_popden)
+  mtrx_lag_lash <- create_ml_lash(df_covid_popden)
+  mtrx_lag_tmax <- create_ml_tmax(df_covid_popden)
+  mtrx_lag_srad <- create_ml_srad(df_covid_popden)
+  mtrx_lag_sph <- create_ml_sph(df_covid_popden)
+  mtrx_lag_pm2.5 <- create_ml_pm2.5(df_covid_popden)
+  
+  # Add crossbasis
+  df_covid_res <- add_crossbasis(df_covid_popden, mtrx_lag_pchange,
+                                 mtrx_lag_lash, mtrx_lag_tmax,
+                                 mtrx_lag_srad, mtrx_lag_sph,
+                                 mtrx_lag_pm2.5, best_lag, best_degree)
+  
+  # Make formula for fitting the model
+  fml_crossbasis <- paste0(
+     names(df_covid_res)[str_detect(
+    names(df_covid_res), "v[0-9]{1,2}\\.l[0-9]{1,2}")],
+                               collapse = " + ") |> eval()
+  fml_mod <- paste("log_cc ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + popden_msq + " , 
+                 fml_crossbasis, " | County_FIPS") |> as.formula()
+  mod <- feglm(fml = fml_mod,
+               data = df_covid_res,
+               family = "gaussian")
+  return (mod)
+}
+```
+
+
+## Bootstrap Justification & Procedure
+
+We considered 10 different potential models under consideration:
+
+3 "regular" models with:
+  - population density as a predictor (*)
+  - population density as a as log offset
+  - no population density predictor 
+3 with % change time spent in grocery/pharmacies multiplied by LA1x10 (low access to groceries within 1 & 10 miles), which functioned as a downscaling procedure:
+  - population density as a predictor (*) 
+  - population density as a log offset
+  - no population density predictor 
+1 using the gamma family for the outcome distribution instead of Poisson
+1 with a quasipoisson outcome distribution instead of Poisson
+1 with new_case_incidence * 1000 as the outcome variable, replacing Mean.R.Avg
+1 with logged confirmed cases as the outcome variable, using a Gaussian distribution for the outcome instead of Poisson (*)
+
+Models with (*) next to them indicate the three models that showed promising performance and were reasonable in the context of the data. To obtain response curves & confidence intervals for these models, we proceed with a bootstrap procedure to robustly estimate model coefficients.
+ 
+```{r bootstrap-popden-pred}
+set.seed(93117)
+# Bootstrap for regular popden as predictor model
+nbootstrap <- 1000
+
+# sampling procedure:
+# dataframe of unique location IDs w/ associated selection probabilities
+# use sample w/ replacement on the dataframe to get bootstrapped df
+df_sample_prob <- df_covid_popden |>
+  select(place_ID, population) |>
+  distinct() |>
+  mutate(s_prob = population / sum(population))
+
+vcov_bootstrap <- list()
+coef_bootstrap <- list()
+groc_bootstrap <- list()
+
+for (i in 1:nbootstrap) {
+  # Sample place_IDs for bootstrapping
+  cur_samp <- sample(df_sample_prob$place_ID,
+                     replace = TRUE,
+                     prob = df_sample_prob$s_prob)
+  # Build bootstrap dataframe
+  df_bootstrap <- data.frame()
+  for (j in 1:length(cur_samp)) {
+    samp <- df_covid_popden |>
+      filter(place_ID == cur_samp[j]) |>
+      mutate(place_ID = j)
+    df_bootstrap <- rbind(df_bootstrap, samp)
+  }
+  
+  mod_bootstrap <- fit_dlnm(df_bootstrap, best_lag, best_degree)
+  
+  # Get grocery pchange crossbasis for downstream extraction of 95% CIs
+  mtrx_pchange <- create_ml_pchange(df_bootstrap)
+  exphist_groc <- create_exphist(mtrx_pchange, lag = best_lag)
+  crossbasis_groc <- exphist_to_crossbasis(exphist_groc, best_lag,
+                                           best_degree)
+  colnames(groc) <- paste("groc.", colnames(groc), sep = "")  
+  
+  # Save coef and vcov for later aggregation/prediction/visualization
+  vcov_bootstrap[[i]] <- vcov(mod_bootstrap)
+  coef_bootstrap[[i]] <- coef(mod_bootstrap)
+  groc_bootstrap[[i]] <- crossbasis_groc
+
+  if (i %% 200 == 0) {
+    print(i)
+  }
+  
+}
+saveRDS(vcov_bootstrap, file = "results/bootstrap/vcov_bootstrap.RDS")
+saveRDS(coef_bootstrap, file = "results/bootstrap/coef_bootstrap.RDS")
+saveRDS(groc_bootstrap, file = "results/bootstrap/groc_bootstrap.RDS")
+```
+
+
+
+
+```{r bootstrap-ds-popden}
+set.seed(9311)
+# Bootstrap for downscaled popden as predictor
+nbootstrap <- 1000
+
+best_degree <- 1
+best_lag <- 11
+
+vcov_bootstrap <- list()
+coef_bootstrap <- list()
+groc_bootstrap <- list()
+
+for (i in 1:nbootstrap) {
+  # Sample place_IDs for bootstrapping
+  cur_samp <- sample(df_sample_prob$place_ID,
+                     replace = TRUE,
+                     prob = df_sample_prob$s_prob)
+  # Build bootstrap dataframe
+  df_bootstrap <- data.frame()
+  for (j in 1:length(cur_samp)) {
+    samp <- df_covid_popden |>
+      filter(place_ID == cur_samp[j]) |>
+      mutate(place_ID = j)
+    df_bootstrap <- rbind(df_bootstrap, samp, row.names = NULL)
+  }
+  
+  row.names(df_bootstrap) <- NULL
+  # mod_bootstrap <- fit_dlnm_ds(df_bootstrap, best_lag, best_degree)
+  
+  mtrx_pchange <- create_ml_pchange_ds(df_bootstrap)
+  exphist_groc <- create_exphist(mtrx_pchange, lag = best_lag)
+  crossbasis_groc <- exphist_to_crossbasis(exphist_groc, best_lag,
+                                           best_degree)
+  colnames(crossbasis_groc) <- paste("groc.",
+        colnames(crossbasis_groc), sep = "")  
+  
+  # Save coef and vcov for later aggregation/prediction/visualization
+ # vcov_bootstrap[[i]] <- vcov(mod_bootstrap)
+ # coef_bootstrap[[i]] <- coef(mod_bootstrap)
+  groc_bootstrap[[i]] <- crossbasis_groc
+  
+  if (i %% 200 == 0) {
+    print(i)
+  }
+  
+}
+saveRDS(vcov_bootstrap, file = "results/bootstrap/vcov_bootstrap_ds.RDS")
+saveRDS(coef_bootstrap, file = "results/bootstrap/coef_bootstrap_ds.RDS")
+saveRDS(groc_bootstrap, file = "results/bootstrap/groc_bootstrap_ds.RDS")
+```
+
+
+```{r bootstrap-log-cc}
+set.seed(93117)
+# Bootstrap for logged confirmed cases as predictor
+nbootstrap <- 1000
+
+vcov_bootstrap <- list()
+coef_bootstrap <- list()
+groc_bootstrap <- list()
+
+for (i in 1:nbootstrap) {
+  # Sample place_IDs for bootstrapping
+  cur_samp <- sample(df_sample_prob$place_ID,
+                     replace = TRUE,
+                     prob = df_sample_prob$s_prob)
+  # Build bootstrap dataframe
+  df_bootstrap <- data.frame()
+  for (j in 1:length(cur_samp)) {
+    samp <- df_covid_popden |>
+      filter(place_ID == cur_samp[j]) |>
+      mutate(place_ID = j)
+    df_bootstrap <- rbind(df_bootstrap, samp)
+  }
+  
+  mod_bootstrap <- fit_dlnm_log_cc(df_bootstrap, best_lag, best_degree)
+  
+  mtrx_pchange <- create_ml_pchange(df_bootstrap)
+  exphist_groc <- create_exphist(mtrx_pchange, lag = best_lag)
+  crossbasis_groc <- exphist_to_crossbasis(exphist_groc, best_lag,
+                                           best_degree)
+  colnames(crossbasis_groc) <- paste("groc.",
+                  colnames(crossbasis_groc), sep = "")  
+  
+  # Save coef and vcov for later aggregation/prediction/visualization
+ vcov_bootstrap[[i]] <- vcov(mod_bootstrap)
+ coef_bootstrap[[i]] <- coef(mod_bootstrap)
+ groc_bootstrap[[i]] <- crossbasis_groc
+  
+  if (i %% 200 == 0) {
+    print(i)
+  }
+  
+}
+saveRDS(vcov_bootstrap, file = "results/bootstrap/vcov_bootstrap_log_cc.RDS")
+saveRDS(coef_bootstrap, file = "results/bootstrap/coef_bootstrap_log_cc.RDS")
+saveRDS(groc_bootstrap, file = "results/bootstrap/groc_bootstrap_log_cc.RDS")
+```
+
+Obtaining relative risk estimates + 95% CIs from the bootstrapped models procedure:
+1. Create matrix of length N (# of bootstrapped models) and width x (# of predictor values to evaluate each model at)
+2. Use crosspred() with the coef and vcov matrices to obtain fitted values for each predictor values (e.g. crosspred_res$allfit)
+3. store in matrix
+4. apply median and quantile (0.025, 0.975) functions over each column of the matrix to obtain estimates of relative risk & CIs for each predictor value
+
+```{r get-est-bootstrap}
+# Load in bootstrapped results
+coef_bootstrap <- readRDS("results/bootstrap/coef_bootstrap.RDS")
+vcov_bootstrap <- readRDS("results/bootstrap/vcov_bootstrap.RDS")
+groc_bootstrap <- readRDS("results/bootstrap/groc_bootstrap.RDS")
+
+# Define predictor values & prediction matrix
+pred_vals <- c(-53:82)
+pred_mat <- matrix(nrow = 1000, ncol = length(pred_vals))
+
+# Get predictions for each row in matrix (represents a
+# unique bootstrap)
+for (i in 1:length(coef_bootstrap)) {
+  cur_coef <- coef_bootstrap[[i]]
+  cur_vcov <- vcov_bootstrap[[i]]
+  groc_ind <- grep("groc", rownames(cur_vcov))
+  
+  # Obtain outcome predictions for -53:82 range
+  cur_pred <- crosspred(
+    basis = groc_bootstrap[[i]],
+    coef = cur_coef[groc_ind],
+    vcov = cur_vcov[groc_ind, groc_ind],
+    model.link = "poisson",
+    at = -53:82
+  )
+  
+  # Store predictions in matrix
+  pred_mat[i, ] <- cur_pred$allfit
+}
+
+# Estimates are on scale of relative risk right now
+df_pred_bootstrap <- data.frame(
+  groc = c(-53:82),
+  estim = apply(pred_mat, 2, mean),
+  lower = apply(pred_mat, 2, 
+                function(x) {quantile(x, 0.025)}),
+  upper = apply(pred_mat, 2,
+                function(x) {quantile(x, 0.975)})
+)
+
+saveRDS(df_pred_bootstrap, 
+        file = "results/bootstrap/bootstrap_est.RDS")
+
+# Plot bootstrapped estimates + 95% CIs
+ggplot(df_pred_bootstrap, 
+       aes(x = groc, y = estim)) +
+  geom_line() +
+  geom_ribbon(aes(ymin = lower, ymax = upper),
+              fill = "blue", alpha = 0.2) +
+  labs(x = "% Change of Time Spent in Groc/Pharm",
+       y = "Estimated RR",
+       title = "Bootstrapped Estimates for Og. Model") +
+  theme_minimal()
+```
+
+
+
+
+```{r get-ests-bootstrap-downscaled}
+# Load in bootstrapped results
+coef_bootstrap_ds <- readRDS("results/bootstrap/coef_bootstrap_ds.RDS")
+vcov_bootstrap_ds <- readRDS("results/bootstrap/vcov_bootstrap_ds.RDS")
+groc_bootstrap_ds <- readRDS("results/bootstrap/groc_bootstrap_ds.RDS")
+
+# Define predictor values & prediction matrix
+pred_mat_ds <- matrix(nrow = 1000, ncol = length(pred_vals))
+
+# Get predictions for each row in matrix (represents a
+# unique bootstrap)
+for (i in 1:length(coef_bootstrap_ds)) {
+  cur_coef <- coef_bootstrap_ds[[i]]
+  cur_vcov <- vcov_bootstrap_ds[[i]]
+  groc_ind <- grep("groc", rownames(cur_vcov))
+  
+  # Obtain outcome predictions for -53:82 range
+  cur_pred <- crosspred(
+    basis = groc_bootstrap_ds[[i]],
+    coef = cur_coef[groc_ind],
+    vcov = cur_vcov[groc_ind, groc_ind],
+    model.link = "poisson",
+    at = -53:82
+  )
+  
+  # Store predictions in matrix
+  pred_mat_ds[i, ] <- cur_pred$allfit
+}
+
+# Estimates are on scale of relative risk right now
+df_pred_bootstrap_ds <- data.frame(
+  groc = c(-53:82),
+  estim = apply(pred_mat_ds, 2, mean),
+  lower = apply(pred_mat_ds, 2, 
+                function(x) {quantile(x, 0.025)}),
+  upper = apply(pred_mat_ds, 2,
+                function(x) {quantile(x, 0.975)})
+)
+
+saveRDS(df_pred_bootstrap_ds, 
+        file = "results/bootstrap/bootstrap_est_ds.RDS")
+
+ggplot(df_pred_bootstrap_ds, 
+       aes(x = groc, y = estim)) +
+  geom_line() +
+  geom_ribbon(aes(ymin = lower, ymax = upper),
+              fill = "blue", alpha = 0.2) +
+  labs(x = "% Change of Time Spent in Groc/Pharm",
+       y = "Estimated RR",
+       title = "Bootstrapped Estimates for Downscaled Model") +
+  theme_minimal()
+```
+
+```{r get-ests-bootstrap-log-cc}
+# Load in bootstrapped results
+coef_bootstrap_log_cc <- readRDS("results/bootstrap/coef_bootstrap_log_cc.RDS")
+vcov_bootstrap_log_cc <- readRDS("results/bootstrap/vcov_bootstrap_log_cc.RDS")
+groc_bootstrap_log_cc <- readRDS("results/bootstrap/groc_bootstrap_log_cc.RDS")
+
+# Define predictor values & prediction matrix
+pred_mat_log_cc <- matrix(nrow = 1000, ncol = length(pred_vals))
+
+# Get predictions for each row in matrix (represents a
+# unique bootstrap)
+for (i in 1:length(coef_bootstrap_log_cc)) {
+  cur_coef <- coef_bootstrap_log_cc[[i]]
+  cur_vcov <- vcov_bootstrap_log_cc[[i]]
+  groc_ind <- grep("groc", rownames(cur_vcov))
+  
+  # Obtain outcome predictions for -53:82 range
+  cur_pred <- crosspred(
+    basis = groc_bootstrap_log_cc[[i]],
+    coef = cur_coef[groc_ind],
+    vcov = cur_vcov[groc_ind, groc_ind],
+    model.link = "gaussian",
+    at = -53:82
+  )
+  
+  # Store predictions in matrix
+  pred_mat_log_cc[i, ] <- cur_pred$allfit
+}
+
+# Estimates are on scale of relative risk right now
+df_pred_bootstrap_log_cc <- data.frame(
+  groc = c(-53:82),
+  estim = apply(pred_mat_log_cc, 2, mean),
+  lower = apply(pred_mat_log_cc, 2, 
+                function(x) {quantile(x, 0.025)}),
+  upper = apply(pred_mat_log_cc, 2,
+                function(x) {quantile(x, 0.975)})
+)
+
+saveRDS(df_pred_bootstrap_log_cc, 
+        file = "results/bootstrap/bootstrap_est_log_cc.RDS")
+
+ggplot(df_pred_bootstrap_log_cc, 
+       aes(x = groc, y = estim)) +
+  geom_line() +
+  geom_ribbon(aes(ymin = lower, ymax = upper),
+                fill = "blue", alpha = 0.2) +
+  labs(x = "% Change of Time Spent in Groc/Pharm",
+       y = "Estimated RR",
+       title = "Bootstrapped Estimates for log(confirmed cases) Outcome") +
+  theme_minimal()
+```
+
+
+
+ 

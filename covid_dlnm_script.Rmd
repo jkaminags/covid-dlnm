@@ -724,6 +724,8 @@ mod_no_popden <- readRDS("results/dlnm-best-models/model_no_popden.RDS")
 mod_res_ds <- readRDS("results/dlnm-best-models/model_res_ds.RDS")
 mod_ds_offset <- readRDS("results/dlnm-best-models/model_ds_offset.RDS")
 mod_ds_no_popden <-readRDS("results/dlnm-best-models/model_ds_no_popden.RDS")
+
+summary(mod_res)
 ```
 
 Producing surface plots for the DLNM model with population density as a regular predictor variable.
@@ -997,6 +999,7 @@ ggsave("results/plots/heatmap_ds_no_popden.png", plot = heatmap_ds_no_popden)
 
 Finding best lag/degree for Gamma outcome dist.
 Only running models w/ popden as an outcome for now
+Downscaling didn't work - "error in feglm.fit - algorithm failed at first iteration. Step-halving could not find a valid set of parameters"
 
 ```{r fit-model-diff-outcome}
 res_outcome <- dlnm_grid(df_covid_popden, mtrx_lag_pchange,
@@ -1095,38 +1098,439 @@ saveRDS(res_outcome_qp,
         file = "~/UCSB/Research/Macdonald lab/COVID/results/dlnm-grid-results/res_outcome_qp.RDS")
 ```
 
+## Models & Visualizations for new_case_incidence Outcome
 
-TODO:
-rerun models with:
-  multiplied % change: DONE (except for offset - this model did not converge oops)
-  different outcome distribution: In progress but Gamma distirbution looks REALLY weird - look into Tweedie instead? can try inverse gaussian?
-  new_case_incidence as outcome, popden as predictor
-  
-  
-  
+Transformed new_case_incidence by multiplying by 1000 and rounding
+need to add new column to dataframe - nci_trans
+then run it thru dlnm_grid_nci
 
-bootstrap - FOR EACH MODEL RERUN!!!!!!!!
- - sample places weighted by population
- - run DLNM model on the sampled data
- - obtain coefficient estimates for each one
- - save coefficient estimates, extract results
- - x is percent change in grocery access, y is ratio of predicted vs baseline, varies by week
+For this section, we are using a transformed version of new_case_incidence as the predictor (replacing Mean.R.Avg). The specific transformation being applied is multiplying by 1000 and rounding. Here we are using a Poisson outcome distribution & fitting models with population density as a predictor only.
+
+```{r nci-dlnm-grid-function}
+dlnm_grid_nci <- function(df_dlnm, mtrx_pchange, mtrx_la1stayhome,
+                      mtrx_tmax, mtrx_srad, mtrx_sph,
+                      mtrx_pm2.5, family = "poisson",
+                      offset = FALSE, include_popden = FALSE) {
+  # Create dataframe of model + AIC results
+  df_dlnm_grid_res <- data.frame(
+    # add in other model metrics here as needed
+    aic = rep(0, times = 60),
+    degree = rep(1:5, each = 12),
+    lag = rep(1:12, times = 5)
+  )
+  
+  # establish DLNM matrix and basis space
+  # crossbasis() to create basis for
+  # specifically predictor & lag
+  # matrix of exposure histories over same lag period
+  # argvar, arglag
+  j <- 1
+  for (degree_i in 1:5) {
+    for (lag_i in 1:12) {
+      # Create full dataframe with added crossbasis matrix columns
+      df_dlnm_temp <- add_crossbasis(df_dlnm,
+                                     mtrx_pchange, mtrx_la1stayhome,
+                                     mtrx_tmax, mtrx_srad, mtrx_sph,
+                                     mtrx_pm2.5, lag_i, degree_i)
+      
+      # Define time-variant formula call for feglm()
+      fml_crossbasis <- paste0(
+        names(df_dlnm_temp)[str_detect(names(df_dlnm_temp),
+                                       "v[0-9]{1,2}\\.l[0-9]{1,2}")],
+                               collapse = " + ") |> eval()
+
+      # Define full formula to put into feglm() call, adding together
+      # time invariant variables and the time-variant formula part
+      # If offset = TRUE then we use offset of logged population 
+      # to correct for bias in using new case incidence as a response variable
+      if (include_popden == TRUE) {
+        fml_feglm <- paste("nci_trans ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + popden_msq + " , 
+                         fml_crossbasis, 
+                         " | County_FIPS") |> as.formula()
+        # popden_msq is included as a predictor for this argument
+        # so the only possible feglm call is WITHOUT and offset
+        mod <- feglm(fml = fml_feglm,
+                     data = df_dlnm_temp,
+                     family = family)    
+      }
+      else {
+        fml_feglm <- paste("nci_trans ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + " , 
+                         fml_crossbasis, 
+                         " | County_FIPS") |> as.formula()
+        
+        # control block for if offset should be included in feglm call
+        if (offset == TRUE ) {
+          mod <- feglm(fml = fml_feglm,
+                       offset = ~log(popden_msq),
+                       data = df_dlnm_temp,
+                       family = family)
+        }
+        else {
+          mod <- feglm(fml = fml_feglm,
+                     data = df_dlnm_temp,
+                     family = family)    
+        }
+      }
+
+      # obtain AIC and store results
+      # AIC = 2k - 2 log likelihood, k = no. of estimates
+      # if model family = quasipoisson, loglik is not calculated 
+      if (family == "quasipoisson") {
+        mod_aic <- mod$deviance + (2 * mod$nparams)
+      }
+      else {
+        ll <- mod$loglik
+        mod_aic <- (2 * length(mod$coefficients)) - (2 * ll) 
+      }
+      df_dlnm_grid_res$aic[j] <- mod_aic
+      df_dlnm_grid_res$degree[j] <- degree_i
+      df_dlnm_grid_res$lag[j] <- lag_i
+      j <- j + 1
+    }
+  }
+  return (df_dlnm_grid_res)
+}
+```
+
+```{r transform-df-covid}
+df_covid_popden <- df_covid_popden |>
+  mutate(nci_trans = round(new_case_incidence_per_k * 1000))
+```
+
+```{r run-nci-trans-model}
+res_nci_trans <- dlnm_grid_nci(df_covid_popden, mtrx_lag_pchange,
+          mtrx_lag_LA1_stayhome, mtrx_lag_tmax,
+          mtrx_lag_srad, mtrx_lag_sph,
+          mtrx_lag_pm2.5, include_popden = TRUE)
+
+saveRDS(res_nci_trans, 
+        file = "~/UCSB/Research/Macdonald lab/COVID/results/dlnm-grid-results/res_nci_trans.RDS")
+
+res_nci_trans |>
+  filter(!(degree == 5 & lag == 11)) |>
+  ggplot(aes(x = lag, y = aic, col = as.factor(degree))) +
+  geom_point()
+```
+
+```{r plot-nci-trans-model}
+best_res_nci_trans <- res_nci_trans |>
+  filter(!(degree == 5 & lag == 11)) |>
+  arrange(aic) |>
+  slice(1)
+
+df_covid_res_nci_trans <- add_crossbasis(df_covid_popden, mtrx_lag_pchange, 
+                               mtrx_lag_LA1_stayhome, mtrx_lag_tmax,
+                               mtrx_lag_srad, mtrx_lag_sph,
+                               mtrx_lag_pm2.5, best_res_nci_trans$lag, 
+                               best_res_nci_trans$degree)
+fml_crossbasis_res_nci_trans <- paste0(
+  names(df_covid_res_nci_trans)[str_detect(
+    names(df_covid_res_nci_trans), "v[0-9]{1,2}\\.l[0-9]{1,2}")],
+                               collapse = " + ") |> eval()
+fml_res_nci_trans <- paste("nci_trans ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + popden_msq + " , 
+                 fml_crossbasis_res_nci_trans, " | County_FIPS") |> as.formula()
+mod_res_nci_trans <- feglm(fml = fml_res_nci_trans,
+                 data = df_covid_res_nci_trans,
+                 family = "poisson")   
+
+exphist_groc_res_nci_trans <- create_exphist(mtrx_lag_pchange, 
+                                   lag = best_res_nci_trans$lag)
+groc <- exphist_to_crossbasis(exphist_groc_res_nci_trans,
+                              best_res_nci_trans$lag,
+                              best_res_nci_trans$degree)
+colnames(groc) <- paste("groc.", colnames(groc), sep = "")
+
+covid_pred_res_nci_trans <- crosspred(
+  groc,
+  mod_res_nci_trans,
+  at = -53:82
+)
+
+saveRDS(covid_pred_res_nci_trans, 
+        file = "results/dlnm-mod-crosspreds/crosspred_res_nci_trans.RDS")
+
+png(filename = "results/plots/surfaceplot_nci_trans.png")
+
+plot.crosspred(covid_pred_res_nci_trans, ptype = "3d")
+
+dev.off()
+```
+
+## Interim Check for Outcome Overdispersion
+
+Overdispersion - or the variance of a dataset being larger than specified by a certain family of modeling distributions - is a common problem in many ecological datasets. Checking for overdispersion in this dataset since Poisson functions poorly in such scenarios and this is a suspected problem.
+
+"Therefore, we define the occurrence of overdispersion θ, if the mean/variance ratio exceeded two, i.e. 𝜃>2." (Kruppa & Hothorn 2021). 
+stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + popden_msq
+```{r}
+# calculate mean & variance of Mean.R.Avg
+summary(mod_res) # 9723 obvs
+outcome_filtered <- df_covid_popden |>
+  select(week, Mean.R.avg, County_FIPS, stay_home_y_n, LA1and10,
+         population, Mean_Tmax, Mean_srad, Mean_sph, pm2.5,
+         Urban, Asthma.Pctl, over_65_., Hispanic_., groc_pharm_pchange_baseline,
+         popden_msq) |>
+  drop_na() |>
+  pull(Mean.R.avg)
+mean(outcome_filtered) / var(outcome_filtered)
+```
+UNDERDISPERSION?????? mean is 1.4 variance is 0.36
+
+
+## Models & Viz for logged outcome + Gaussian dist.
+
+In this scenario, we are using log(confirmed_cases_fill_noNeg) as the outcome for the model & using a Gaussian distribution as the model family.
+
+```{r log-cc-dlnm-func}
+dlnm_grid_log_cc <- function(df_dlnm, mtrx_pchange, mtrx_la1stayhome,
+                      mtrx_tmax, mtrx_srad, mtrx_sph,
+                      mtrx_pm2.5, family = "gaussian",
+                      offset = FALSE, include_popden = FALSE) {
+  # Create dataframe of model + AIC results
+  df_dlnm_grid_res <- data.frame(
+    # add in other model metrics here as needed
+    aic = rep(0, times = 60),
+    degree = rep(1:5, each = 12),
+    lag = rep(1:12, times = 5)
+  )
+  
+  # establish DLNM matrix and basis space
+  # crossbasis() to create basis for
+  # specifically predictor & lag
+  # matrix of exposure histories over same lag period
+  # argvar, arglag
+  j <- 1
+  for (degree_i in 1:5) {
+    for (lag_i in 1:12) {
+      # Create full dataframe with added crossbasis matrix columns
+      df_dlnm_temp <- add_crossbasis(df_dlnm,
+                                     mtrx_pchange, mtrx_la1stayhome,
+                                     mtrx_tmax, mtrx_srad, mtrx_sph,
+                                     mtrx_pm2.5, lag_i, degree_i)
+      
+      # Define time-variant formula call for feglm()
+      fml_crossbasis <- paste0(
+        names(df_dlnm_temp)[str_detect(names(df_dlnm_temp),
+                                       "v[0-9]{1,2}\\.l[0-9]{1,2}")],
+                               collapse = " + ") |> eval()
+
+      # Define full formula to put into feglm() call, adding together
+      # time invariant variables and the time-variant formula part
+      # If offset = TRUE then we use offset of logged population 
+      # to correct for bias in using new case incidence as a response variable
+      if (include_popden == TRUE) {
+        fml_feglm <- paste("log_cc ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + popden_msq + " , 
+                         fml_crossbasis, 
+                         " | County_FIPS") |> as.formula()
+        # popden_msq is included as a predictor for this argument
+        # so the only possible feglm call is WITHOUT and offset
+        mod <- feglm(fml = fml_feglm,
+                     data = df_dlnm_temp,
+                     family = family)    
+      }
+      else {
+        fml_feglm <- paste("log_cc ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + " , 
+                         fml_crossbasis, 
+                         " | County_FIPS") |> as.formula()
+        
+        # control block for if offset should be included in feglm call
+        if (offset == TRUE ) {
+          mod <- feglm(fml = fml_feglm,
+                       offset = ~log(popden_msq),
+                       data = df_dlnm_temp,
+                       family = family)
+        }
+        else {
+          mod <- feglm(fml = fml_feglm,
+                     data = df_dlnm_temp,
+                     family = family)    
+        }
+      }
+
+      # obtain AIC and store results
+      # AIC = 2k - 2 log likelihood, k = no. of estimates
+      # if model family = quasipoisson, loglik is not calculated 
+      if (family == "quasipoisson") {
+        mod_aic <- mod$deviance + (2 * mod$nparams)
+      }
+      else {
+        ll <- mod$loglik
+        mod_aic <- (2 * length(mod$coefficients)) - (2 * ll) 
+      }
+      df_dlnm_grid_res$aic[j] <- mod_aic
+      df_dlnm_grid_res$degree[j] <- degree_i
+      df_dlnm_grid_res$lag[j] <- lag_i
+      j <- j + 1
+    }
+  }
+  return (df_dlnm_grid_res)
+}
+```
+
+```{r add-log-cc}
+# Adding logged confirmed_cases to the DLNM data
+df_covid_popden <- df_covid_popden |>
+  mutate(log_cc = log(confirmed_cases_fill_noNeg))
+```
+
+Fitting model
+
+```{r run-log-cc-model}
+res_log_cc <- dlnm_grid_log_cc(df_covid_popden, mtrx_lag_pchange,
+          mtrx_lag_LA1_stayhome, mtrx_lag_tmax,
+          mtrx_lag_srad, mtrx_lag_sph,
+          mtrx_lag_pm2.5, include_popden = TRUE)
+
+saveRDS(res_log_cc, 
+        file = "~/UCSB/Research/Macdonald lab/COVID/results/dlnm-grid-results/res_log_cc.RDS")
+
+# res_log_cc |>
+#   filter(!(degree == 5 & lag == 5)) |>
+#   ggplot(aes(x = lag, y = aic, col = as.factor(degree))) +
+#   geom_point()
+```
+
+Plotting model results as surface plo
+
+```{r plot-log-cc-model}
+res_log_cc <- readRDS("results/dlnm-grid-results/res_log_cc.RDS")
+best_res_log_cc <- res_log_cc |>
+  arrange(aic) |>
+  slice(3)
+
+df_covid_res_log_cc <- add_crossbasis(df_covid_popden, mtrx_lag_pchange, 
+                               mtrx_lag_LA1_stayhome, mtrx_lag_tmax,
+                               mtrx_lag_srad, mtrx_lag_sph,
+                               mtrx_lag_pm2.5, best_res_log_cc$lag, 
+                               best_res_log_cc$degree)
+fml_crossbasis_res_log_cc <- paste0(
+  names(df_covid_res_log_cc)[str_detect(
+    names(df_covid_res_log_cc), "v[0-9]{1,2}\\.l[0-9]{1,2}")],
+                               collapse = " + ") |> eval()
+fml_res_log_cc <- paste("log_cc ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + popden_msq + " , 
+                 fml_crossbasis_res_log_cc, " | County_FIPS") |> as.formula()
+mod_res_log_cc <- feglm(fml = fml_res_log_cc,
+                 data = df_covid_res_log_cc,
+                 family = "gaussian")   
+
+exphist_groc_res_log_cc <- create_exphist(mtrx_lag_pchange, 
+                                   lag = best_res_log_cc$lag)
+groc <- exphist_to_crossbasis(exphist_groc_res_log_cc,
+                              best_res_log_cc$lag,
+                              best_res_log_cc$degree)
+colnames(groc) <- paste("groc.", colnames(groc), sep = "")
+
+covid_pred_res_log_cc <- crosspred(
+  groc,
+  mod_res_log_cc,
+  at = 0:200,
+  lag = 0
+)
+
+saveRDS(covid_pred_res_log_cc, 
+        file = "results/dlnm-mod-crosspreds/crosspred_res_log_cc.RDS")
+
+png(filename = "results/plots/surfaceplot_log_cc.png")
+
+plot.crosspred(covid_pred_res_log_cc, ptype = "3d")
+
+dev.off()
+
+# also make heatmap for the logged confirmed cases model
+mod_res_log_cc <- covid_pred_res_log_cc$matfit
+matfit_res_log_cc <- transform_for_heatmap(mod_res_log_cc)
+heatmap_res_log_cc <- responseCurveLagSpecificPlots(matfit_res_log_cc, 
+                                                    type = "tile",
+                              subtitle = "Log(confirmed_cases) as predictor")
+ggsave("results/plots/heatmap_log_cc.png", plot = heatmap_res_log_cc)
+
+# make plot with CIs for lag = 0?
+plot(covid_pred_res_log_cc, ptype = "overall")
+```
+Try with downscaled % change x LA1x10
+
+```{r run-log-cc-ds-mod}
+res_log_cc_ds <- dlnm_grid_log_cc(df_covid_popden, mtrx_lag_pchange_ds,
+          mtrx_lag_LA1_stayhome, mtrx_lag_tmax,
+          mtrx_lag_srad, mtrx_lag_sph,
+          mtrx_lag_pm2.5, include_popden = TRUE)
+
+saveRDS(res_log_cc_ds, 
+        file = "~/UCSB/Research/Macdonald lab/COVID/results/dlnm-grid-results/res_log_cc_ds.RDS")
+```
+
+```{r plot-log-cc-ds-mod}
+best_res_log_cc_ds <- res_log_cc_ds |>
+  arrange(aic) |>
+  slice(2)
+
+df_covid_res_log_cc_ds <- add_crossbasis(df_covid_popden, mtrx_lag_pchange_ds, 
+                               mtrx_lag_LA1_stayhome, mtrx_lag_tmax,
+                               mtrx_lag_srad, mtrx_lag_sph,
+                               mtrx_lag_pm2.5, best_res_log_cc_ds$lag, 
+                               best_res_log_cc_ds$degree)
+fml_crossbasis_res_log_cc_ds <- paste0(
+  names(df_covid_res_log_cc_ds)[str_detect(
+    names(df_covid_res_log_cc_ds), "v[0-9]{1,2}\\.l[0-9]{1,2}")],
+                               collapse = " + ") |> eval()
+fml_res_log_cc_ds <- paste("log_cc ~ stay_home_y_n + LA1and10 + Urban + Asthma.Pctl + Poverty.Pctl + Hispanic_. + over_65_. + popden_msq + " , 
+                 fml_crossbasis_res_log_cc_ds, " | County_FIPS") |> as.formula()
+mod_res_log_cc_ds <- feglm(fml = fml_res_log_cc_ds,
+                 data = df_covid_res_log_cc_ds,
+                 family = "gaussian")   
+
+exphist_groc_res_log_cc_ds <- create_exphist(mtrx_lag_pchange_ds, 
+                                   lag = best_res_log_cc_ds$lag)
+groc <- exphist_to_crossbasis(exphist_groc_res_log_cc_ds,
+                              best_res_log_cc_ds$lag,
+                              best_res_log_cc_ds$degree)
+colnames(groc) <- paste("groc.", colnames(groc), sep = "")
+
+covid_pred_res_log_cc_ds <- crosspred(
+  groc,
+  mod_res_log_cc_ds,
+  at = -53:82
+)
+
+saveRDS(covid_pred_res_log_cc_ds, 
+        file = "results/dlnm-mod-crosspreds/crosspred_res_log_cc_ds.RDS")
+
+png(filename = "results/plots/surfaceplot_log_cc_ds.png")
+
+plot.crosspred(covid_pred_res_log_cc_ds, ptype = "3d")
+
+dev.off()
+
+# also make heatmap for the logged confirmed cases model
+mod_res_log_cc_ds <- covid_pred_res_log_cc_ds$matfit
+matfit_res_log_cc_ds <- transform_for_heatmap(mod_res_log_cc_ds)
+heatmap_res_log_cc_ds <- responseCurveLagSpecificPlots(matfit_res_log_cc_ds, 
+                                                    type = "tile",
+                              subtitle = "Downscaled log(confirmed_cases) as predictor")
+ggsave("results/plots/heatmap_log_cc_ds.png", plot = heatmap_res_log_cc_ds)
+```
+
+
 move onto DiD model
 
 
+```{r}
+best_res_ds <- readRDS("results/dlnm-grid-results/res_ds.RDS") |>
+  arrange(aic) |>
+  slice(1)
+mod_res_ds <- readRDS("results/dlnm-best-models/model_res.RDS")
+exphist_groc_res_ds <- create_exphist(mtrx_lag_pchange_ds, 
+                                      lag = best_res_ds$lag)
+groc <- exphist_to_crossbasis(exphist_groc_res_ds,
+                              best_res_ds$lag,
+                              best_res_ds$degree)
+colnames(groc) <- paste("groc.", colnames(groc), sep = "")
 
-**FIXED TIME - WEEK**
-
-Poisson 48
-
-Quasi 48
-
-
-
-**FIXED TIME - MONTH**
-
-Poisson 48
-
-Quasi 48
-
+covid_pred_res_ds <- crosspred(
+  groc,
+  mod_res_ds,
+  at = -10:100
+)
+plot(covid_pred_res_ds, ptype = "overall")
+```
 

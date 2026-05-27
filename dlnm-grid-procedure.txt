@@ -1,0 +1,37 @@
+## Procedure for Fitting & Plotting DLNM Models
+
+This document is meant to outline the general procedure for fitting and plotting distributed lag non-linear models
+for how food deserts impacted COVID-19 transmission during and immediately after the 2020 lockdown in California.
+Further documentation on specific uses for functions & steps can be found in the covid_dlnm_script.Rmd file.
+
+0. Create lag matrices of exposure histories for all time-varying variables
+
+1. Define functions for fitting & plotting
+  a. {create_exphist} creates an exposure history for a time-varying variable
+  b. {exphist_to_crossbasis} converts the exposure history to a crossbasis matrix
+  c. {add_crossbasis} uses the above two functions to create exposure histories & crossbasis matrices 
+    the 6 time-varying covariates included in the DLNM model.
+  d. {dlnm_grid} uses the {add_crossbasis} function to add crossbasis matrices to the given dataframe,
+    defines a formula call for {feglm()} that depends on the specified outcome & model family, 
+    and fits a series of 60 models over a time lag of 1 to 12 weeks and a polynomial degree of 1 to 5.
+    Note that the polynomial degree refers to the degree of the crossbasis & not the model itself.
+    Returns a dataframe with AIC values for each combination of time lag and polynomial degree.
+    
+2. Call the {dlnm_grid} function on the dataframe & lag matrices. Save output to results/dlnm-grid-results.
+
+3. Extract the time lag & degree of the best model (the model with the lowest AIC value). 
+
+  Use the {add_crossbasis} and {feglm()} functions to fit a single DLNM model with that specific lag/degree.
+  Save the model object in results/dlnm-best-models
+  
+4. Use the {create_exphist} function to create exposure history matrix for predictor variable (usually 
+  this is mtrx_lag_pchange). Remember to input the best lag.
+  
+5. Use the {exphist_to_crossbasis} function to convert this matrix to a crossbasis (input best lag & degree).
+ This will serve as the predictor matrix to extract predicted outcomes from the DLNM model.
+ 
+6. Use the {crosspred} function (from the dlnm package) to predict values of the outcome at various values of 
+  the predictor variable. Store result in results/dlnm-mod-crosspreds
+  
+7. Plot the predicted values as a surface plot using {plot.crosspred}. Save the plot to the device in
+  results/plots
